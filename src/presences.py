@@ -3,6 +3,8 @@ import binascii
 import json
 import time
 
+from src.presence_fields import get_field
+
 class Presences:
     def __init__(self, Requests, log):
         self.Requests = Requests
@@ -43,42 +45,51 @@ class Presences:
 
     def get_presence(self):
         presences = self.Requests.fetch(url_type="local", endpoint="/chat/v4/presences", method="get")
-        if presences is None:
+        # The reply can be None (request failed) or an unexpected shape; the
+        # "presences" entry must be a list, else callers would iterate a
+        # dict or crash on a KeyError. Never raise on a bad reply.
+        if not isinstance(presences, dict):
             return None
-        return presences['presences']
+        entries = presences.get("presences")
+        return entries if isinstance(entries, list) else None
 
     def get_game_state(self, presences):
         private_presence = self.get_private_presence(presences)
         if private_presence:
-            # Temp fix: Riot is swapping between nested and flat API structures.
-            # Check for nested structure.
-            if "matchPresenceData" in private_presence:
-                return private_presence["matchPresenceData"]["sessionLoopState"]
-            # Check for flattened structure.
-            elif "sessionLoopState" in private_presence:
-                return private_presence["sessionLoopState"]
-            else:
-                # No known structure found, log and fail
-                self.log("ERROR: Unknown presence API structure in 'get_game_state'.")
-                return private_presence["matchPresenceData"]["sessionLoopState"]
+            # Riot swaps between nested and flat presence layouts (and has
+            # shipped unknown ones): get_field reads the key from both and
+            # returns None on a layout nobody knows, instead of raising.
+            return get_field(private_presence, "sessionLoopState")
         return None
 
     def get_private_presence(self, presences):
+        # The status request can fail and return None (or anything that is
+        # not a list): return quietly instead of crashing on the loop.
+        if not isinstance(presences, list):
+            return None
         for presence in presences:
-            if presence['puuid'] == self.Requests.puuid:
+            # Entries can be malformed after a patch (not a dict, or missing
+            # "puuid"/"private"); skip them instead of raising.
+            if not isinstance(presence, dict):
+                continue
+            puuid = presence.get("puuid")
+            private = presence.get("private")
+            if puuid is None or private is None:
+                continue
+            if puuid == self.Requests.puuid:
                 #preventing vry from crashing when lol is open
                 # print(presence)
                 # print(presence.get("championId"))
                 if presence.get("championId") is not None or presence.get("product") == "league_of_legends":
                     return None
                 else:
-                    if presence['private'] == "": 
+                    if private == "": 
                         return None
                     # Double-encode tolerant decode: None (rate-limited log)
                     # instead of an exception on malformed blobs.
                     # Debug
                     # self.log(f"DEBUG: Decoded Private Presence -> {decoded_private}")
-                    return self._decode_private_payload(presence['private'], "get_private_presence")
+                    return self._decode_private_payload(private, "get_private_presence")
         return None
 
     def decode_presence(self, private):

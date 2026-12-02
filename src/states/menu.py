@@ -1,3 +1,24 @@
+from src.presence_fields import describe_layout, presence_fields
+
+# Layouts (describe_layout tuples) already reported, so an unrecognized
+# presence layout is logged once, not on every poll. Key names only.
+_REPORTED_LAYOUTS = set()
+
+
+def _warn_unknown_layout(log, site, decodedPresence):
+    """Log one unrecognized presence layout once, using key names only
+    (never values), so a new game layout cannot spam the log or crash."""
+    layout = describe_layout(decodedPresence)
+    if layout in _REPORTED_LAYOUTS:
+        return
+    _REPORTED_LAYOUTS.add(layout)
+    try:
+        log("presence layout not recognised in '%s' (keys: %s); missing fields use defaults"
+            % (site, ", ".join(layout)))
+    except Exception:
+        pass
+
+
 class Menu:
     def __init__(self, Requests, log, presences):
         self.Requests = Requests
@@ -6,30 +27,36 @@ class Menu:
 
     def get_party_json(self, GamePlayersPuuid, presencesDICT):
         party_json = {}
+        # The status request can fail and return None (or anything that is
+        # not a list): return quietly instead of crashing on the loop.
+        if not isinstance(presencesDICT, list):
+            return party_json
         for presence in presencesDICT:
-            if presence["puuid"] in GamePlayersPuuid:
-                decodedPresence = self.presences.decode_presence(presence["private"])
+            # Entries can be malformed after a patch (not a dict, or no
+            # "puuid"); skip them instead of raising.
+            puuid = presence.get("puuid") if isinstance(presence, dict) else None
+            if puuid is None:
+                continue # Skip entries without a puuid (non-dict entries)
+            if puuid in GamePlayersPuuid:
+                decodedPresence = self.presences.decode_presence(presence.get("private"))
                 if decodedPresence["isValid"]:
                     
-                    # Temp fix: Riot is swapping between nested and flat API structures.
-                    party_size = 0
-                    party_id = ""
-                    if "partyPresenceData" in decodedPresence: # Check for nested structure
-                        party_size = decodedPresence["partyPresenceData"]["partySize"]
-                        party_id = decodedPresence["partyPresenceData"]["partyId"]
-                    elif "partySize" in decodedPresence: # Check for flattened structure
-                        party_size = decodedPresence["partySize"]
-                        party_id = decodedPresence["partyId"]
-                    else:
-                        # No known structure found, log and fail
-                        self.log("ERROR: Unknown presence API structure in 'get_party_json'.")
-                        party_id = decodedPresence["partyPresenceData"]["partyId"]
+                    # Riot swaps between nested and flat presence layouts
+                    # (and has shipped unknown ones): presence_fields()
+                    # reads both and never raises.
+                    fields = presence_fields(decodedPresence)
+                    party_size = fields["partySize"]
+                    party_id = fields["partyId"]
+                    if party_size is None or party_id is None:
+                        _warn_unknown_layout(self.log, "get_party_json", decodedPresence)
+                    party_size = 0 if party_size is None else party_size
+                    party_id = "" if party_id is None else party_id
 
                     if party_size > 1:
                         try:
-                            party_json[party_id].append(presence["puuid"])
+                            party_json[party_id].append(puuid)
                         except KeyError:
-                            party_json.update({party_id: [presence["puuid"]]})
+                            party_json.update({party_id: [puuid]})
 
         #remove non-in-game parties from with one player in game
         parties_to_delete = []
@@ -47,8 +74,15 @@ class Menu:
         party_id = ""
         seen_puuids = set()
 
+        # The status request can fail and return None (or anything that is
+        # not a list): return quietly instead of crashing on the loop.
+        if not isinstance(presencesDICT, list):
+            return res
         for presence in presencesDICT:
-            if presence["puuid"] == self_puuid:
+            # Entries can be malformed after a patch (not a dict, or no
+            # "puuid"); skip them instead of raising.
+            puuid = presence.get("puuid") if isinstance(presence, dict) else None
+            if puuid == self_puuid:
                 # If multiple XMPP resources are online for the same
                 # account (e.g. official Riot Client + V3 probe session),
                 # the presence dict contains one entry per resource.
@@ -56,53 +90,48 @@ class Menu:
                 if self_puuid in seen_puuids:
                     continue
                 seen_puuids.add(self_puuid)
-                decodedPresence = self.presences.decode_presence(presence["private"])
+                decodedPresence = self.presences.decode_presence(presence.get("private"))
                 if decodedPresence["isValid"]:
                     
-                    # Temp fix: Riot is swapping between nested and flat API structures.
-                    account_level = 0
-                    if "partyPresenceData" in decodedPresence: # Check for nested structure
-                        party_id = decodedPresence["partyPresenceData"]["partyId"]
-                        account_level = decodedPresence["playerPresenceData"]["accountLevel"]
-                    elif "partyId" in decodedPresence: # Check for flattened structure
-                        party_id = decodedPresence["partyId"]
-                        account_level = decodedPresence["accountLevel"]
-                    else:
-                        # No known structure found, log and fail
-                        self.log("ERROR: Unknown presence API structure in 'get_party_members' (self).")
-                        party_id = decodedPresence["partyPresenceData"]["partyId"]
-                        
-                    res.append({"Subject": presence["puuid"], "PlayerIdentity": {"AccountLevel": account_level}})
+                    # Riot swaps between nested and flat presence layouts
+                    # (and has shipped unknown ones): presence_fields()
+                    # reads both and never raises.
+                    fields = presence_fields(decodedPresence)
+                    party_id = fields["partyId"]
+                    account_level = fields["accountLevel"]
+                    if party_id is None or account_level is None:
+                        _warn_unknown_layout(self.log, "get_party_members (self)", decodedPresence)
+                    party_id = "" if party_id is None else party_id
+                    account_level = 0 if account_level is None else account_level
+                    res.append({"Subject": puuid, "PlayerIdentity": {"AccountLevel": account_level}})
         
         # Find other party members
         for presence in presencesDICT:
-            if presence["puuid"] == self_puuid:
-                continue # Skip self
-            # De-dup by puuid (other party members may also be online
-            # on multiple XMPP resources).
-            if presence["puuid"] in seen_puuids:
+            # Entries can be malformed after a patch (not a dict, or no
+            # "puuid"); skip them instead of raising. Self is already added.
+            puuid = presence.get("puuid") if isinstance(presence, dict) else None
+            if puuid is None or puuid == self_puuid:
+                continue # Skip self, and skip entries without a puuid
+            if puuid in seen_puuids:
                 continue
-            seen_puuids.add(presence["puuid"])
+            seen_puuids.add(puuid)
 
-            decodedPresence = self.presences.decode_presence(presence["private"])
+            decodedPresence = self.presences.decode_presence(presence.get("private"))
             if decodedPresence["isValid"]:
                 
-                # Temp fix: Riot is swapping between nested and flat API structures.
-                current_party_id = ""
-                account_level = 0
-                if "partyPresenceData" in decodedPresence: # Check for nested structure
-                    current_party_id = decodedPresence["partyPresenceData"]["partyId"]
-                    account_level = decodedPresence["playerPresenceData"]["accountLevel"]
-                elif "partyId" in decodedPresence: # Check for flattened structure
-                    current_party_id = decodedPresence["partyId"]
-                    account_level = decodedPresence["accountLevel"]
-                else:
-                    # No known structure found, log and fail
-                    self.log("ERROR: Unknown presence API structure in 'get_party_members' (other).")
-                    current_party_id = decodedPresence["partyPresenceData"]["partyId"]
+                # Riot swaps between nested and flat presence layouts
+                # (and has shipped unknown ones): presence_fields()
+                # reads both and never raises.
+                fields = presence_fields(decodedPresence)
+                current_party_id = fields["partyId"]
+                account_level = fields["accountLevel"]
+                if current_party_id is None or account_level is None:
+                    _warn_unknown_layout(self.log, "get_party_members (other)", decodedPresence)
+                current_party_id = "" if current_party_id is None else current_party_id
+                account_level = 0 if account_level is None else account_level
 
                 if current_party_id == party_id:
-                    res.append({"Subject": presence["puuid"], "PlayerIdentity": {"AccountLevel": account_level}})
+                    res.append({"Subject": puuid, "PlayerIdentity": {"AccountLevel": account_level}})
                     
         self.log(f"retrieved party members: {res}")
         return res

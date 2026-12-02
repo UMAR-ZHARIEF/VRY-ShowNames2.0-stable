@@ -56,6 +56,8 @@ from src.match_context import MatchContext
 from src import static_content
 from src.state_polling import derive_game_state, next_poll_seconds, pregame_draw_decision, render_signature, should_declare_disconnected, should_redraw
 from src.os import get_os
+from src.presence_fields import resolve_game_mode
+from src.cycle_guard import CycleGuard
 
 # Render-on-change: fingerprint of the last drawn output. A cycle whose
 # Server / lobby display state, draw-gate state, and the other per-session
@@ -325,7 +327,23 @@ try:
 
     firstTime = True
     firstPrint = True
+    # One failed update cycle must not end the program (see src/cycle_guard.py).
+    # The yellow line is built here as rich markup; an opening square bracket
+    # coming from an exception message is escaped the way rich expects (a
+    # backslash before it), so such a message cannot break the line. A closing
+    # bracket needs no escape: rich has no escape sequence for "]".
+    _cycle_guard = CycleGuard(
+        log,
+        console_print=lambda text: richConsole.print(
+            "[yellow]"
+            + text.replace("[", "\\[")
+            + "[/yellow]"
+        ),
+    )
     while True:
+        # Count failed updates per cycle: a pass that failed before keeps its
+        # count, a pass that did not fail clears it (see src/cycle_guard.py).
+        _cycle_guard.begin_cycle()
         table.clear()
         table.set_default_field_names()
         table.reset_runtime_col_flags()
@@ -451,7 +469,7 @@ try:
                 pstats.clear_runtime_cache()
             continue
 
-        if True:
+        try:
             log(f"getting new {game_state} scoreboard")
             lastGameState = game_state
             game_state_dict = {
@@ -468,31 +486,16 @@ try:
             # get new presence
             presence = presences.get_presence()
             priv_presence = presences.get_private_presence(presence)
-            
-            # Temp fix: Riot is swapping between nested and flat API structures.
-            # The private presence can decode to None right at a match boundary,
-            # which used to raise TypeError and kill the app (seen in logs
-            # log-171/226/552). Keep the previous ctx.gamemode for this cycle.
-            party_state = ""
-            if not isinstance(priv_presence, dict):
-                log("private presence unavailable at match boundary, keeping previous mode")
-            else:
-                if "partyPresenceData" in priv_presence: # Check for nested structure
-                    party_state = priv_presence["partyPresenceData"]["partyState"]
-                elif "partyState" in priv_presence: # Check for flattened structure
-                    party_state = priv_presence["partyState"]
-                else:
-                    # No known structure found, log and fail
-                    log("ERROR: Unknown presence API structure in 'main'.")
-                    party_state = priv_presence["partyPresenceData"]["partyState"]
 
-                if (
-                    priv_presence["provisioningFlow"] == "CustomGame"
-                    or party_state == "CUSTOM_GAME_SETUP"
-                ):
-                    ctx.gamemode = "Custom Game"
-                else:
-                    ctx.gamemode = gamemodes.get(priv_presence["queueId"])
+            # The private presence can decode to None right at a match boundary
+            # or carry a layout this program does not know (the game changes it
+            # between patches). Never crash on it: keep the previous mode.
+            if isinstance(priv_presence, dict):
+                _mode = resolve_game_mode(priv_presence, gamemodes, ctx.gamemode, log)
+                if _mode is not None:
+                    ctx.gamemode = _mode
+            else:
+                log("private presence unavailable at match boundary, keeping previous mode")
 
             heartbeat_data = {
                 "time": int(time.time()),
@@ -1525,6 +1528,12 @@ try:
                                 f"Already played with {played['name']} (last {played['agent']}) {stats.convert_time(played['time_diff'])} ago. (Total played {played['times']} times)"
                             )
                 already_played_with = []
+
+        except Exception:
+            # One failed update must not end the program (2026-12-02: a game
+            # patch removed a presence key and the red banner ended the session).
+            _cycle_guard.handle()
+            continue
         if cfg.cooldown == 0:
             input("Press enter to fetch again...")
         else:

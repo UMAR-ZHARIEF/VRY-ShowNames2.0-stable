@@ -16,6 +16,7 @@ import time
 from dataclasses import dataclass
 
 from src.constants import NUMBERTORANKS
+from src.presence_fields import get_field
 
 _REAL = "real"
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -201,8 +202,9 @@ def build_presence_payload(presence, data, overrides, map_dict, gamemodes, color
         party_access = presence.get("partyAccessibility")
         party_state = presence.get("partyState")
     else:
-        # No known structure found, log and fail
-        session_state = presence["matchPresenceData"]["sessionLoopState"]
+        # Unknown layout: read through the tolerant field reader instead of
+        # raising; session_state stays None and the card is skipped below.
+        session_state = get_field(presence, "sessionLoopState")
 
     # Party overrides apply to all three states from a single point.
     if overrides.party_size is not None:
